@@ -12,15 +12,23 @@ function RunStatus({ p }) {
   if (!r.finishedAt) {
     const checked = Math.max(r.found - r.pending, 0);
     const phase = { opening: 'Opening source page', reading: 'Reading event details', checking: 'Checking link' }[r.current?.phase];
-    return <span>{checked} of {r.found} links checked{phase && <> · {phase} ({checked + 1} of {r.found}) · <a href={r.current.url} target="_blank" rel="noreferrer">Open source</a></>}</span>;
+    return <span>{checked} of {r.found} links checked{phase && <>. {phase} ({checked + 1} of {r.found}), <a href={r.current.url} target="_blank" rel="noreferrer">Open source</a></>}</span>;
   }
   const parts = [[r.detailsSaved ?? r.stored, r.detailsSaved === undefined ? 'events saved' : 'event pages read and saved'],
-    [r.review, 'need checking'], [r.skipped, 'skipped'], [r.failed, 'could not be read']]
+    [r.sent, 'listed in your app'], [r.review, 'need checking'], [r.skipped, 'skipped'], [r.failed, 'could not be read']]
     .filter(([n]) => n).map(([n, l]) => `${n} ${l}`);
   const error = r.error?.replace(/^Completeness cannot be verified against the source listing(?:; )?/, '');
   const warnings = [...new Set([error, ...(r.discoveryWarnings ?? [])].filter(Boolean))];
   if (!warnings.length && r.found && r.complete === false) warnings.push('Listing completeness unverified');
-  return <span className={warnings.length ? 'err' : 'mute'}>{when(r.finishedAt)}{r.sourceLocation && ` · ${r.sourceLocation}`} · {r.found} links found · {parts.join(', ') || 'nothing stored'}{r.completeness === 'matched-rendered-cards' && ' · Matched all displayed cards'}{warnings.length > 0 && ` · ${warnings.join(' · ')}`}</span>;
+  return <span className={warnings.length ? 'err' : 'mute'}>{when(r.finishedAt)}{r.sourceLocation && `, ${r.sourceLocation}`}. {r.found} links found, {parts.join(', ') || 'nothing stored'}.{r.completeness === 'matched-rendered-cards' && ' Matched all displayed cards.'}{warnings.length > 0 && ` ${warnings.join('. ')}`}</span>;
+}
+
+function Progress({ p }) {
+  const r = p.lastRun;
+  if (!r || r.finishedAt) return null;
+  const known = r.found > 0 && r.phase !== 'queued';
+  const pct = known ? Math.min(100, Math.round((Math.max(r.found - r.pending, 0) / r.found) * 100)) : 0;
+  return <div className={`bar ${known ? '' : 'indeterminate'}`} role="progressbar" aria-label="Import progress" aria-valuenow={known ? pct : undefined} aria-valuemin="0" aria-valuemax="100"><i style={known ? { width: `${pct}%` } : undefined} /></div>;
 }
 
 export default function Platforms({ state, act, viewResults }) {
@@ -38,7 +46,7 @@ export default function Platforms({ state, act, viewResults }) {
       const out = await act('/import-listings', { urls }, ({ queued, alreadyRunning }) => {
         const started = queued ? `${queued} ${queued === 1 ? 'listing page' : 'listing pages'} queued` : '';
         const running = alreadyRunning ? `${alreadyRunning} already running` : '';
-        return [started, running].filter(Boolean).join(' · ');
+        return [started, running].filter(Boolean).join(', ');
       });
       if (out) setLinks('');
     } finally { setStarting(false); }
@@ -51,39 +59,41 @@ export default function Platforms({ state, act, viewResults }) {
 
   return (
     <>
-      <form className="card" onSubmit={startImport}>
-        <label htmlFor="listing-links">Event listing links</label>
+      <form className="hero" onSubmit={startImport}>
+        <h1>Bring in events from any listing page</h1>
+        <p className="lede">Paste the link to a page that lists events. The importer opens every event on it, checks the details and lists the good ones in your app.</p>
+        <label className="sr" htmlFor="listing-links">Event listing links</label>
         <textarea id="listing-links" rows={3} value={links} onChange={(e) => setLinks(e.target.value)}
           required disabled={starting} spellCheck={false} placeholder="https://example.com/events" aria-describedby="listing-links-hint" />
-        <span className="hint" id="listing-links-hint">Paste one page link per line. Open Events to review or download the saved data.</span>
-        <div className="row">
-          <button className="btn main" disabled={starting || !links.trim()}>{starting ? 'Starting…' : 'Import events'}</button>
+        <div className="hero-foot">
+          <span className="hint" id="listing-links-hint">One page link per line. Review or download the results under Events.</span>
+          <button className="btn main big" disabled={starting || !links.trim()}>{starting ? 'Starting…' : 'Import events'}</button>
         </div>
       </form>
-      <section className="card">
+
+      <section className="panel">
         <div className="between">
           <h2>Import history</h2>
-          <div className="row">
-            <button className="btn quiet" onClick={() => setForm({ ...EMPTY })}>Set up a source</button>
-          </div>
+          <button className="btn quiet" onClick={() => setForm({ ...EMPTY })}>Set up a source</button>
         </div>
-        {!state.platforms.length && <p className="mute">Your imports will appear here.</p>}
+        {!state.platforms.length && <p className="empty">Your imports will appear here once you paste a link above.</p>}
         <ul className="list">
           {state.platforms.map((p) => {
             const running = p.lastRun && !p.lastRun.finishedAt;
             return (
-              <li key={p.id}>
+              <li key={p.id} className={running ? 'live' : ''}>
                 <div className="grow">
-                  <b>{p.name}</b>
+                  <b className="src-name">{p.name}</b>
                   <div className="mute small wrap">{p.url}</div>
-                  <div className="small"><RunStatus p={p} /></div>
+                  <Progress p={p} />
+                  <div className="small run"><RunStatus p={p} /></div>
                   {p.autoRun > 0 && <div className="mute small">Imports every {p.autoRun} hours</div>}
                 </div>
                 <div className="row">
-                  {p.lastRun?.finishedAt && p.lastRun.stored > 0 && <button className="btn" onClick={() => viewResults(p.id)}>View events ({p.lastRun.stored})</button>}
+                  {p.lastRun?.finishedAt && p.lastRun.stored > 0 && <button className="btn main" onClick={() => viewResults(p.id)}>View events ({p.lastRun.stored})</button>}
                   <button className="btn quiet" disabled={running} onClick={() => act('/platform/run', { id: p.id }, 'Import started')}>{running ? 'Importing…' : 'Import again'}</button>
                   <button className="btn quiet" onClick={() => setForm({ ...EMPTY, ...p })}>Source settings</button>
-                  <button className="btn quiet" onClick={() => window.confirm(`Remove ${p.name}? Events already listed stay listed.`) && act('/platform/remove', { id: p.id })}>Remove</button>
+                  <button className="btn quiet danger" onClick={() => window.confirm(`Remove ${p.name}? Events already listed stay listed.`) && act('/platform/remove', { id: p.id })}>Remove</button>
                 </div>
               </li>
             );
@@ -121,7 +131,7 @@ export default function Platforms({ state, act, viewResults }) {
         </dialog>
       )}
 
-      <details className="card">
+      <details className="panel fold">
         <summary>Recent activity</summary>
         <div className="log">{state.log.length ? state.log.slice(0, 30).map((l) => (
           <div key={l.at + l.message}><span className="mute">{new Date(l.at).toLocaleTimeString()}</span> {l.message}</div>

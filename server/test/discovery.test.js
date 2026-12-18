@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { findLinks } from '../src/fetch.js';
 import { districtListingCity, districtListingFacts, districtPageData, districtDetail } from '../src/district.js';
 import { createManager } from '../src/manager.js';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { memoryStore } from './helpers.js';
 import { toDraft } from '../src/api.js';
 import { validate } from '../src/validate.js';
 
@@ -51,7 +50,7 @@ test('run accounts for stored, uncertain and failed candidates and closes its se
   let closed = 0;
   const context = { close: async () => { closed++; } };
   const event = { is_single_event: true, title: 'A', description: 'Test', category: 'Music', start_date: '2099-01-01', start_time: '', end_date: '', end_time: '', venue_name: '', venue_address: '', city: 'X', price_from: '', currency: '', ticket_tiers: [], artists: [], languages: [], age_limit: '', image_url: '', organizer: '', terms: [] };
-  const manager = await createManager({ file: `${await mkdtemp(`${tmpdir()}/account-`)}/db.json`, delayMs: 0, deps: {
+  const manager = await createManager({ store: memoryStore(), delayMs: 0, deps: {
     createSession: async () => context,
     render: async (url, opts) => {
       assert.equal(opts.context, context);
@@ -72,7 +71,7 @@ test('run accounts for stored, uncertain and failed candidates and closes its se
 test('unreadable source responses force review and prevent auto-listing', async () => {
   const complete = { is_single_event: true, title: 'Test', description: 'A test.', category: 'Music', start_date: '2099-01-10', start_time: '', end_date: '', end_time: '', venue_name: '', venue_address: '', city: 'Goa', price_from: '', currency: '', ticket_tiers: [], artists: [], languages: [], age_limit: '', image_url: '', organizer: '', terms: [] };
   let sent = 0;
-  const manager = await createManager({ file: `${await mkdtemp(`${tmpdir()}/warning-`)}/db.json`, delayMs: 0, deps: {
+  const manager = await createManager({ store: memoryStore(), delayMs: 0, deps: {
     render: async url => ({ html: url.endsWith('/list') ? '<a href="/event">event</a>' : '<body>event</body>', finalUrl: url, responseErrors: url.endsWith('/event') ? ['response timed out'] : [] }),
     extract: async () => complete, create: async () => { sent++; },
   } });
@@ -108,7 +107,7 @@ test('queues content links once even when a listing has a featured rail and site
 test('adding an existing URL by hand refreshes its saved event immediately', async () => {
   const url = 'https://example.test/event';
   let date = '2099-01-01';
-  const manager = await createManager({ file: `${await mkdtemp(`${tmpdir()}/refresh-`)}/db.json`, delayMs: 0, deps: {
+  const manager = await createManager({ store: memoryStore(), delayMs: 0, deps: {
     render: async () => ({ html: '<main>Concert</main>', finalUrl: url }),
     extract: async () => ({ is_single_event: true, title: 'Concert', start_date: date, city: 'Goa', ticket_tiers: [] }),
   } });
@@ -126,7 +125,7 @@ test('importing the same listing twice reads the changed detail page, even after
   const base = 'https://example.test';
   let description = 'Originally announced';
   let reads = 0;
-  const manager = await createManager({ file: `${await mkdtemp(`${tmpdir()}/fresh-listing-`)}/db.json`, delayMs: 0, deps: {
+  const manager = await createManager({ store: memoryStore(), delayMs: 0, deps: {
     render: async (url, { listing }) => {
       if (!listing) reads++;
       return { html: listing ? '<a href="/a">A</a>' : `<main>${description}</main>`, finalUrl: url };
@@ -161,19 +160,19 @@ test('a city prefix from a District listing never applies to a different site', 
 
 test('exporting one listing preserves the source details and affiliate link after another import', async () => {
   const base = 'https://example.test';
-  const file = `${await mkdtemp(`${tmpdir()}/listing-export-`)}/db.json`;
+  const store = memoryStore();
   let description = 'First source check';
   const deps = {
     render: async (url, { listing }) => ({ html: listing ? '<a href="/shared">Shared show</a>' : '<h1>Show</h1>', finalUrl: url }),
     extract: async () => ({ is_single_event: true, title: 'Show', description, city: 'Guwahati', category: 'Music', start_date: '2099-01-01', ticket_tiers: [] }),
   };
-  const manager = await createManager({ file, deps, delayMs: 0 });
+  const manager = await createManager({ store, deps, delayMs: 0 });
   const first = await manager.addPlatform({ url: base + '/list-a', affiliateParam: 'ref=first' });
   const second = await manager.addPlatform({ url: base + '/list-b', affiliateParam: 'ref=second' });
   await manager.runPlatform(first.id); await manager.idle();
   description = 'Updated at second source check';
   await manager.runPlatform(second.id); await manager.idle();
-  const reopened = await createManager({ file, deps, delayMs: 0 });
+  const reopened = await createManager({ store, deps, delayMs: 0 });
   const ids = reopened.state().events.map(r => r.id);
   const [a] = reopened.exportEvents(ids, first.id);
   assert.equal(reopened.state(first.id).events[0].event.description, 'First source check');
@@ -198,7 +197,7 @@ test('uses displayed card evidence instead of the featured duplicate or a promot
 test('records outside the latest location listing remain available as earlier imports', async () => {
   const base = 'https://example.test';
   let scoped = false;
-  const manager = await createManager({ file: `${await mkdtemp(`${tmpdir()}/scope-`)}/db.json`, delayMs: 0, deps: {
+  const manager = await createManager({ store: memoryStore(), delayMs: 0, deps: {
     render: async url => url === base + '/list'
       ? { html: scoped ? '<a href="/a">A</a>' : '<a href="/a">A</a><a href="/b">B</a>', finalUrl: url, sourceLocation: scoped ? 'Shillong' : undefined }
       : { html: '<main>Concert</main>', finalUrl: url },

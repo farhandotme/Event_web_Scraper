@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { readPage, findLinks } from './fetch.js';
 import { validate } from './validate.js';
-import { isObjectId, toDraft, toPayload } from './api.js';
+import { cityVenueId, isObjectId, toDraft, toPayload } from './api.js';
 import { EVENT_SCHEMA } from './extract.js';
 import { districtListingFacts, districtPageData } from './district.js';
 
@@ -31,39 +29,39 @@ function clean(input, old) {
   return out;
 }
 
-export async function createManager({ file = 'data/db.json', deps, delayMs = 3000 }) {
-  await mkdir(dirname(file), { recursive: true });
-  let db = {};
-  try { db = JSON.parse(await readFile(file, 'utf8')); }
-  catch (err) { if (err.code !== 'ENOENT') throw err; }
+/** Fills in anything missing, upgrades older saved data, and ends runs that a restart interrupted. */
+export function normalizeDb(db = {}) {
   db.events ??= {};
   db.runExports ??= {};
   db.log ??= [];
-  db.skippedUrls ??= {}; // retain legacy data, but do not use AI classifications as a cache
-  db.settings ??= { listingStatus: 'DRAFT' };
-  db.venues ??= {};
+  db.settings = { listingStatus: 'DRAFT', autoList: true, ...db.settings };
   db.platforms ??= (db.sources ?? []).map((s) => ({ id: hash(s.url), name: new URL(s.url).hostname,
     affiliatePlatformId: '', affiliateParam: '', autoRun: 0, autoSend: false, ...s }));
-  delete db.sources;
-  for (const p of db.platforms) { // a restart interrupts any run in progress
+  for (const old of ['sources', 'venues', 'skippedUrls']) delete db[old]; // no longer used
+  for (const p of db.platforms) {
     if (p.lastRun && !p.lastRun.finishedAt) Object.assign(p.lastRun, { finishedAt: new Date().toISOString(), error: 'Interrupted by a restart' });
   }
+  return db;
+}
+
+/** `store` keeps everything in MongoDB: load() returns the saved data, save(db) writes the changes. */
+export async function createManager({ store, deps, delayMs = 3000 }) {
+  if (!store) throw new Error('createManager needs a store');
+  const db = normalizeDb(await store.load());
 
   let saving = Promise.resolve();
-  const save = () => (saving = saving.catch(() => {}).then(async () => {
-    await writeFile(`${file}.tmp`, JSON.stringify(db, null, 2));
-    await rename(`${file}.tmp`, file);
-  }));
+  const save = () => (saving = saving.catch(() => {}).then(() => store.save(db)));
   const log = (message) => {
     db.log = [{ at: new Date().toISOString(), message }, ...db.log].slice(0, 100);
   };
   const platformOf = (record) => db.platforms.find((p) => p.id === record.platformId);
 
-  const venueFor = (record) => record.venueId || db.venues[venueKey(record.event)] || '';
+  // No venue records: a venue ID is made from the city, unless a person typed one in Edit.
+  const venueFor = (record) => record.venueId || cityVenueId(record.event.city);
 
   function draftFor(record, platform) {
     const event = record.sourceEvent ?? record.event;
-    const venueId = venueKey(event) === venueKey(record.event) ? venueFor(record) : db.venues[venueKey(event)];
+    const venueId = venueKey(event) === venueKey(record.event) ? venueFor(record) : cityVenueId(event.city);
     return toDraft(event, record.url, { venueId, listing: record.sourceListing,
       affiliatePlatformId: platform?.affiliatePlatformId, affiliateParam: platform?.affiliateParam });
   }
@@ -91,7 +89,6 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
 
   function publishProblems(record) {
     const problems = [];
-    if (!isObjectId(venueFor(record))) problems.push('Choose the venue from your app in Edit');
     const twin = Object.values(db.events)
       .find((r) => r.id !== record.id && r.status === 'sent' && sameEvent(r.event, record.event));
     if (twin) problems.push('An event with the same title, date and city was already sent');
@@ -203,6 +200,11 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
     }
     await save();
     log(`${outcome === 'review' ? 'Needs checking' : 'Read source details'}: ${event.title || url}`);
+    const fresh = db.events[id];
+    if (db.settings.autoList && outcome === 'ready' && fresh && !fresh.edited) {
+      try { await send(id); outcome = 'sent'; }
+      catch (err) { log(`Could not list ${event.title || url}: ${err.message}`); }
+    }
     return outcome;
   }
 
@@ -272,7 +274,7 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
               run.detailsSaved += 1;
               const record = db.events[hash(job.url)];
               const event = record.sourceEvent ?? record.event;
-              const venueId = venueKey(event) === venueKey(record.event) ? venueFor(record) : db.venues[venueKey(event)];
+              const venueId = venueKey(event) === venueKey(record.event) ? venueFor(record) : cityVenueId(event.city);
               const snapshots = db.runExports[job.platform.id];
               if (snapshots) snapshots[record.id] = {
                 event, url: record.url, venueId, sourceListing: record.sourceListing,
@@ -452,10 +454,10 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
       }
     },
     async updateSettings(s) {
-      db.settings = { listingStatus: s.listingStatus === 'PUBLISHED' ? 'PUBLISHED' : 'DRAFT' };
+      db.settings = { listingStatus: s.listingStatus === 'PUBLISHED' ? 'PUBLISHED' : 'DRAFT', autoList: s.autoList !== false };
       await save();
     },
-    async edit(id, changes, { venueId, rememberVenue = false } = {}) {
+    async edit(id, changes, { venueId } = {}) {
       const record = db.events[id];
       if (!record) throw new Error('event not found');
       if (record.status === 'sent') throw new Error('already listed; change it in your own system');
@@ -464,20 +466,13 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
       const key = venueKey(event);
       const selected = venueId === undefined ? (key === venueKey(record.event) ? record.venueId : '') : String(venueId).trim();
       if (selected && !isObjectId(selected)) throw new Error('Enter the 24-character venue ID from your app');
-      if (rememberVenue && (!key || !selected)) throw new Error('Add a city, venue name and venue ID before saving the match');
       record.event = event;
       record.venueId = selected || '';
-      if (rememberVenue) db.venues[key] = selected;
       record.edited = true;
       record.sourceWarnings = [];
       record.evidenceProblems = [];
       record.updatedAt = new Date().toISOString();
       check(record);
-      if (rememberVenue) {
-        for (const other of Object.values(db.events)) {
-          if (other !== record && other.status !== 'sent' && venueKey(other.event) === key) check(other);
-        }
-      }
       await save();
     },
     async remove(id) {
@@ -499,5 +494,7 @@ export async function createManager({ file = 'data/db.json', deps, delayMs = 300
       return { sent, failed };
     },
     idle: () => idle,
+    /** Resolves when everything is written to the store. Call before shutting down. */
+    flush: () => saving.catch(() => {}),
   };
 }
