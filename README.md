@@ -12,7 +12,7 @@ Reads events from listing pages such as District, saves them in **MongoDB**, and
 ## Setup (Node 20.6+, MongoDB 5+)
     npm run install:all
     npx --prefix server playwright install chromium --with-deps
-    cp server/.env.example server/.env    # ADMIN_PASSWORD, MONGODB_URI, GEMINI_API_KEY, EVENT_API_URL (+ token)
+    cp server/.env.example server/.env    # ADMIN_PASSWORD, MONGODB_URI, GEMINI_API_KEY, EVENT_API_URL
     npm run build                         # builds client/dist
     npm start                             # http://127.0.0.1:3000
 
@@ -20,7 +20,7 @@ Development: `npm run dev:server` and `npm run dev:client` in two terminals (UI 
 
 ## How it works
 1. **Import**: paste one or more listing links (for example a city's events page) and select **Import events**. Use **Source settings** to add affiliate tracking or an automatic schedule (every 6, 12 or 24 hours).
-2. The importer opens every event page, reads it, checks it (date not past, prices found on the page, city present) and saves it in MongoDB.
+2. New listing sources run every 24 hours while the server is running. Each run reads the listing and checks discovered URLs against events saved in MongoDB. It opens new event pages, validates them and saves them. A failed extraction can be tried again on the next run. A failed delivery uses the already saved event on retry. To refresh an existing event’s details, paste its individual event link in **Events**.
 3. Events that pass every check are **listed in your app automatically** (POST to `EVENT_API_URL`). The rest appear under **Events > Needs checking** with the reason. Fix them in Edit, then **List now**. Turn automatic listing off in **Settings** if you want to review first.
 4. Running a listing again never lists an event twice, including after a restart.
 

@@ -86,8 +86,13 @@ test('large imports are written in batches', real, async () => {
 test('after a restart nothing is listed twice and history is kept', real, async () => {
   await withDatabase(async ({ open }) => {
     const created = [];
+    const openedDetails = [];
+    let cards = '<a href="/events/a">A</a><a href="/events/b">B</a>';
     const deps = {
-      render: async (url) => ({ html: url.endsWith('/list') ? '<a href="/events/a">A</a><a href="/events/b">B</a>' : `<body>${url.slice(-1)}</body>`, finalUrl: url }),
+      render: async (url, { listing }) => {
+        if (!listing) openedDetails.push(url);
+        return { html: listing ? cards : `<body>${url.slice(-1)}</body>`, finalUrl: url };
+      },
       extract: async (page) => ({ ...sampleEvent(page.text.trim()), title: `Show ${page.text.trim()}`, city: page.text.trim() === 'a' ? 'Nagpur' : 'Goa' }),
       create: async (payload) => { created.push(payload); return { id: `app-${created.length}` }; },
     };
@@ -108,6 +113,12 @@ test('after a restart nothing is listed twice and history is kept', real, async 
     assert.equal(created.length, 2, 'running again after a restart lists nothing new');
     assert.equal(restarted.state().platforms[0].lastRun.unchanged, 2);
     assert.equal(restarted.state(id).hasRunSnapshot, true);
+    assert.equal(openedDetails.length, 2);
+    cards += '<a href="/events/c">C</a>';
+    await restarted.runPlatform(id); await restarted.idle();
+    assert.deepEqual(openedDetails.map(url => url.slice(-1)), ['a','b','c']);
+    assert.deepEqual(created.map(e => e.title), ['Show a','Show b','Show c']);
+    assert.equal(restarted.state().platforms[0].lastRun.previouslySaved, 2);
   });
 });
 

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-const EMPTY = { id: '', name: '', url: '', linkContains: '', affiliatePlatformId: '', affiliateParam: '', autoRun: 0 };
+const EMPTY = { id: '', name: '', url: '', linkContains: '', affiliatePlatformId: '', affiliateParam: '', autoRun: 24 };
 
 const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
@@ -15,6 +15,7 @@ function RunStatus({ p }) {
     return <span>{checked} of {r.found} links checked{phase && <>. {phase} ({checked + 1} of {r.found}), <a href={r.current.url} target="_blank" rel="noreferrer">Open source</a></>}</span>;
   }
   const parts = [[r.detailsSaved ?? r.stored, r.detailsSaved === undefined ? 'events saved' : 'event pages read and saved'],
+    [r.previouslySaved, 'already saved'],
     [r.sent, 'listed in your app'], [r.review, 'need checking'], [r.skipped, 'skipped'], [r.failed, 'could not be read']]
     .filter(([n]) => n).map(([n, l]) => `${n} ${l}`);
   const error = r.error?.replace(/^Completeness cannot be verified against the source listing(?:; )?/, '');

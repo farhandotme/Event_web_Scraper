@@ -145,7 +145,7 @@ export function toDraft(e, sourceUrl, opts = {}) {
 }
 
 export async function createEvent(payload) {
-  const { EVENT_API_URL, EVENT_API_TOKEN } = process.env;
+  const { EVENT_API_URL } = process.env;
   if (!EVENT_API_URL)
     throw new Error(
       "The event API is not configured. Set EVENT_API_URL on the importer server",
@@ -156,7 +156,6 @@ export async function createEvent(payload) {
       "content-type": "application/json",
       accept: "application/json",
       "idempotency-key": payload.slug,
-      ...(EVENT_API_TOKEN && { authorization: `Bearer ${EVENT_API_TOKEN}` }),
     },
     body: JSON.stringify(payload),
     redirect: "error",

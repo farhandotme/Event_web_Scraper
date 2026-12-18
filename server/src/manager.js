@@ -6,6 +6,16 @@ import { EVENT_SCHEMA } from './extract.js';
 import { districtListingFacts, districtPageData } from './district.js';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+// Keep event/session query parameters intact. Marketing tags do not identify a show.
+function eventKey(url) {
+  const u = new URL(url);
+  u.hash = '';
+  for (const key of [...u.searchParams.keys()]) {
+    if (/^(?:utm_.+|gclid|fbclid)$/i.test(key)) u.searchParams.delete(key);
+  }
+  u.searchParams.sort();
+  return u.href;
+}
 const norm = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 const venueKey = (e) => {
   const parts = [e.city, e.venue_name].map((part) => (part ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase());
@@ -48,6 +58,15 @@ export function normalizeDb(db = {}) {
 export async function createManager({ store, deps, delayMs = 3000 }) {
   if (!store) throw new Error('createManager needs a store');
   const db = normalizeDb(await store.load());
+  const byUrl = new Map();
+  function indexRecord(record) {
+    for (const url of [record.url, record.detailUrl, ...(record.aliases ?? [])].filter(Boolean)) {
+      const key = eventKey(url);
+      if (!byUrl.has(key) || record.status === 'sent') byUrl.set(key, record.id);
+    }
+  }
+  for (const record of Object.values(db.events)) indexRecord(record);
+  const knownRecord = url => db.events[byUrl.get(eventKey(url))];
 
   let saving = Promise.resolve();
   const save = () => (saving = saving.catch(() => {}).then(() => store.save(db)));
@@ -155,9 +174,17 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
 
   /** Returns what happened: sent, ready, review, unchanged or skipped. */
   async function importOne(url, platform, context, onPhase = () => {}, listingFacts) {
-    const id = hash(url);
+    const existing = knownRecord(url);
     onPhase('opening');
     const rendered = await deps.render(url, { context });
+    const detailUrl = rendered.finalUrl || url;
+    const redirected = !existing && knownRecord(detailUrl);
+    if (redirected) {
+      redirected.aliases = [...new Set([...(redirected.aliases ?? []), url])];
+      indexRecord(redirected);
+      if (platform) return 'known';
+    }
+    const id = existing?.id ?? redirected?.id ?? hash(url);
     const page = {
       ...readPage(rendered.html),
       listing: listingFacts,
@@ -175,7 +202,7 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
     const old = db.events[id];
     const checkedAt = new Date().toISOString();
     const sourceWarnings = rendered.responseErrors?.length ? ['Some source responses could not be read. Check this event against its source page.'] : [];
-    const record = { id, url, event, sourceWarnings, platformId: platform?.id ?? old?.platformId ?? null,
+    const record = { id, url: old?.url ?? url, detailUrl, aliases: old?.aliases, event, sourceWarnings, platformId: platform?.id ?? old?.platformId ?? null,
       updatedAt: checkedAt, checkedAt };
     applyListingFacts(record, listingFacts);
     check(record, [page.text, ...page.jsonLd, ...Object.values(page.meta),
@@ -198,6 +225,7 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
       db.events[id] = record;
       outcome = record.status;
     }
+    indexRecord(db.events[id]);
     await save();
     log(`${outcome === 'review' ? 'Needs checking' : 'Read source details'}: ${event.title || url}`);
     const fresh = db.events[id];
@@ -210,9 +238,25 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
 
   // One job at a time, to be gentle with the sites.
   const sessions = new WeakMap();
-  const queue = [];
+  let queue = [];
   let working = null;
   let idle = Promise.resolve();
+  const retryDelivery = record => db.settings.autoList && record.status === 'ready' && !record.edited;
+  function account(run, platform, url, outcome, record, reused = false) {
+    run[outcome] += 1;
+    run.pending -= 1;
+    if (!record) { run.outcomes.push({ url, outcome }); return; }
+    if (reused) run.previouslySaved += 1;
+    else run.detailsSaved += 1;
+    const event = record.sourceEvent ?? record.event;
+    const snapshots = db.runExports[platform.id];
+    if (snapshots) snapshots[record.id] = {
+      event, url: record.url, venueId: venueKey(event) === venueKey(record.event) ? venueFor(record) : cityVenueId(event.city),
+      sourceListing: record.sourceListing, checks: record.sourceChecks ?? record.problems ?? [], status: record.status,
+      affiliatePlatformId: platform.affiliatePlatformId, affiliateParam: platform.affiliateParam,
+    };
+    run.outcomes.push({ url, outcome, recordId: record.id, detailCheckedAt: record.checkedAt ?? record.updatedAt, reused });
+  }
   const finish = async (run) => {
     if (run && !run.finishedAt && run.pending <= 0) {
       run.finishedAt = new Date().toISOString();
@@ -220,16 +264,21 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
       delete run.current;
       run.stored = run.sent + run.ready + run.review + run.unchanged;
       run.accounted = run.stored + run.skipped + run.failed;
-      run.extracted = run.stored;
+      run.extracted = run.detailsSaved;
+      const snapshots = db.runExports[run.platformId];
+      if (snapshots && !run.error) {
+        const current = new Set(run.outcomes.map(o => o.recordId));
+        for (const id of Object.keys(snapshots)) if (!current.has(id)) delete snapshots[id];
+      }
       run.missing = Math.max(0, run.found - run.accounted);
       const context = sessions.get(run);
       if (context) { await context.close().catch((err) => log(`Could not close browser session: ${err.message}`)); sessions.delete(run); }
       run.complete = false;
       run.completeness = 'unverified';
       if (run.browserCardUrls?.length && !run.error && !run.discoveryWarnings?.length &&
-          run.found === run.browserCardUrls.length && run.detailsSaved === run.found) {
-        const saved = new Set(run.outcomes.filter(o => o.detailCheckedAt).map(o => o.url));
-        run.complete = run.browserCardUrls.every(url => saved.has(url));
+          run.found === run.browserCardUrls.length && run.detailsSaved + run.previouslySaved === run.found) {
+        const saved = new Set(run.outcomes.filter(o => o.recordId).map(o => eventKey(o.url)));
+        run.complete = run.browserCardUrls.every(url => saved.has(eventKey(url)));
         if (run.complete) run.completeness = 'matched-rendered-cards';
       }
     }
@@ -247,42 +296,47 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
           const { html, finalUrl, pages, apiData = [], responseErrors = [], sourceLocation } = await deps.render(job.url, { context, listing: true });
           if (run && sourceLocation) run.sourceLocation = sourceLocation;
           if (run && responseErrors.length) run.discoveryWarnings = [`Unable to read ${responseErrors.length} JSON response(s)`];
-          const links = [...new Set((pages ?? [{ html, url: finalUrl }]).flatMap((page) =>
-            findLinks(page.html, page.url, job.listing.linkContains, Infinity, () => false, apiData, page.observedLinks)))];
-          const factsByUrl = sourceLocation && new Map((pages ?? [{ html, url: finalUrl }]).flatMap((page) => [...districtListingFacts(page.html, page.url)]));
+          const candidates = (pages ?? [{ html, url: finalUrl }]).flatMap((page) =>
+            findLinks(page.html, page.url, job.listing.linkContains, Infinity, () => false, apiData, page.observedLinks));
+          const links = [...new Map(candidates.map(url => [eventKey(url), url])).values()];
+          const factsByUrl = sourceLocation ? new Map((pages ?? [{ html, url: finalUrl }]).flatMap(page =>
+            [...districtListingFacts(page.html, page.url)].map(([url, facts]) => [eventKey(url), facts]))) : undefined;
           if (run && factsByUrl?.size) run.browserCardUrls = [...factsByUrl.keys()];
           log(`${job.listing.name}: found ${links.length} ${sourceLocation ? `links with ${sourceLocation} selected` : 'candidate links'}`);
-          const queued = links.filter((url) => enqueue({ url, platform: job.listing, run, listingFacts: factsByUrl ? factsByUrl.get(url) : undefined })).length;
           if (run) {
             run.phase = 'extracting';
             run.found = links.length;
-            run.pending = queued;
-            run.duplicateQueued = links.length - queued;
+            run.pending = links.length;
+            const details = [];
+            for (const url of links) {
+              const record = knownRecord(url);
+              if (record && !retryDelivery(record)) {
+                account(run, job.listing, url, record.status === 'sent' ? 'unchanged' : record.status, record, true);
+              } else details.push({ url, platform: job.listing, run, listingFacts: factsByUrl?.get(eventKey(url)) });
+            }
+            // Complete this source first so overlapping sources can reuse its saved events in bulk.
+            queue = details.concat(queue);
             if (!links.length) run.error = 'No event links found on this page. Open Edit > Advanced and set "Event links contain".';
           }
         } else {
           if (run) run.current = { url: job.url, phase: 'checking' };
-          const outcome = await importOne(job.url, job.platform, run && sessions.get(run), (phase) => {
+          let outcome = run && knownRecord(job.url) ? 'known' : await importOne(job.url, job.platform, run && sessions.get(run), (phase) => {
             if (run) {
               run.current.phase = phase;
               if (phase === 'reading') run.detailPagesRead += 1;
             }
           }, job.listingFacts);
           if (run) {
-            run[outcome] += 1; run.pending -= 1;
-            if (outcome !== 'skipped') {
-              run.detailsSaved += 1;
-              const record = db.events[hash(job.url)];
-              const event = record.sourceEvent ?? record.event;
-              const venueId = venueKey(event) === venueKey(record.event) ? venueFor(record) : cityVenueId(event.city);
-              const snapshots = db.runExports[job.platform.id];
-              if (snapshots) snapshots[record.id] = {
-                event, url: record.url, venueId, sourceListing: record.sourceListing,
-                checks: record.sourceChecks ?? record.problems ?? [], status: record.status,
-                affiliatePlatformId: job.platform.affiliatePlatformId, affiliateParam: job.platform.affiliateParam,
-              };
+            const record = outcome === 'skipped' ? undefined : knownRecord(job.url);
+            const reused = outcome === 'known';
+            if (reused) {
+              outcome = record.status === 'sent' ? 'unchanged' : record.status;
+              if (retryDelivery(record)) {
+                try { await send(record.id); outcome = 'sent'; }
+                catch (err) { log(`Could not list ${record.event.title}: ${err.message}`); outcome = record.status; }
+              }
             }
-            run.outcomes.push({ url: job.url, outcome, ...(outcome !== 'skipped' && { detailCheckedAt: db.events[hash(job.url)].checkedAt }) });
+            account(run, job.platform, job.url, outcome, record, reused);
           }
         }
       } catch (err) {
@@ -314,8 +368,8 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
   const running = (p) => Boolean(p.lastRun && !p.lastRun.finishedAt);
 
   function queuePlatform(p) {
-    db.runExports[p.id] = {};
-    p.lastRun = { startedAt: new Date().toISOString(), finishedAt: null, phase: 'queued', found: 0, pending: 0,
+    db.runExports[p.id] ??= {};
+    p.lastRun = { platformId: p.id, previouslySaved: 0, startedAt: new Date().toISOString(), finishedAt: null, phase: 'queued', found: 0, pending: 0,
       detailPagesRead: 0, detailsSaved: 0,
       sent: 0, ready: 0, review: 0, unchanged: 0, skipped: 0, failed: 0, outcomes: [], error: '' };
     enqueue({ url: p.url, listing: p, run: p.lastRun });
@@ -332,6 +386,8 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
   function platformRecord(url, input, previous) {
     const affiliatePlatformId = String(input.affiliatePlatformId ?? '').trim();
     if (affiliatePlatformId && !isObjectId(affiliatePlatformId)) throw new Error('Affiliate platform ID must be 24 characters (copy it from your admin panel)');
+    const interval = Number(input.autoRun ?? previous?.autoRun ?? 24);
+    const autoRun = [6, 12, 24].includes(interval) ? interval : 0;
     return {
       ...previous,
       id: previous?.id ?? hash(url),
@@ -341,7 +397,8 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
       max: Math.max(Number(input.max) || 30, 1),
       affiliatePlatformId,
       affiliateParam: String(input.affiliateParam ?? '').trim().replace(/^[?&]/, ''),
-      autoRun: [6, 12, 24].includes(Number(input.autoRun)) ? Number(input.autoRun) : 0,
+      autoRun,
+      ...(previous && previous.autoRun !== autoRun && { scheduleStartedAt: new Date().toISOString() }),
       autoSend: false,
     };
   }
@@ -377,13 +434,13 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
       const run = p.lastRun;
       if (run?.sourceLocation && run.finishedAt && !run.error &&
           run.found > 0 && run.outcomes?.length === run.found) {
-        listings.set(p.id, new Set(run.outcomes.map(({ url }) => url)));
+        listings.set(p.id, new Set(run.outcomes.map(o => o.recordId ?? hash(o.url))));
       }
     }
     return listings;
   }
 
-  const wasInEarlierListing = (record, listings) => listings.get(record.platformId)?.has(record.url) === false;
+  const wasInEarlierListing = (record, listings) => listings.get(record.platformId)?.has(record.id) === false;
 
   return {
     exportEvents(ids, sourceId) {
@@ -407,8 +464,9 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
       const records = Object.values(db.events);
       const snapshots = sourceId && db.runExports[sourceId];
       const source = snapshots && db.platforms.find(p => p.id === sourceId);
-      const displayed = source ? source.lastRun.outcomes.filter(o => o.detailCheckedAt).flatMap(outcome => {
-        const id = hash(outcome.url);
+      const displayed = source ? [...new Map(source.lastRun.outcomes.filter(o => o.detailCheckedAt)
+        .map(o => [o.recordId ?? hash(o.url), o])).values()].flatMap(outcome => {
+        const id = outcome.recordId ?? hash(outcome.url);
         const saved = snapshots[id];
         if (!saved) return [];
         const current = db.events[id]?.checkedAt === outcome.detailCheckedAt ? db.events[id] : undefined;
@@ -449,7 +507,8 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
     async tick() {
       const now = Date.now();
       for (const p of db.platforms) {
-        const due = !p.lastRun || now - Date.parse(p.lastRun.startedAt) >= p.autoRun * 3600_000;
+        const lastCheck = Math.max(Date.parse(p.lastRun?.startedAt) || 0, Date.parse(p.scheduleStartedAt) || 0);
+        const due = now - lastCheck >= p.autoRun * 3600_000;
         if (p.autoRun > 0 && !running(p) && due) await runPlatform(p.id);
       }
     },
@@ -478,6 +537,7 @@ export async function createManager({ store, deps, delayMs = 3000 }) {
     async remove(id) {
       if (db.events[id]?.status === 'sent') throw new Error('listed events are kept to stop duplicates');
       if (sending.has(id)) throw new Error('The event is being listed. Wait for the result before deleting');
+      for (const [key, indexedId] of byUrl) if (indexedId === id) byUrl.delete(key);
       delete db.events[id];
       await save();
     },

@@ -43,8 +43,7 @@ test('imported events are listed in the app automatically, and failures are retr
   });
   const apiUrl = await listen(destination);
   const previousUrl = process.env.EVENT_API_URL;
-  const previousToken = process.env.EVENT_API_TOKEN;
-  Object.assign(process.env, { EVENT_API_URL: `${apiUrl}/events`, EVENT_API_TOKEN: 'fixture-token' });
+  process.env.EVENT_API_URL = `${apiUrl}/events`;
   const pages = {
     'https://shows.test/list': '<a href="/events/a">A</a><a href="/events/b">B</a><a href="/events/c">C</a>',
     'https://shows.test/events/a': 'Alpha', 'https://shows.test/events/b': 'Beta', 'https://shows.test/events/c': 'Gamma',
@@ -111,7 +110,7 @@ test('imported events are listed in the app automatically, and failures are retr
     assert.ok(beta.additionalInfo.some((info) => info.label === 'Venue' && info.value === 'Hall, Goa'));
     assert.equal(beta.affiliatePlatformId, apid);
     assert.match(beta.affiliateUrl, /^https:\/\/shows\.test\/events\/[ab]\?ref=me$/);
-    assert.deepEqual(requests.map(({ path, method, token }) => [path, method, token]), Array(3).fill(['/events', 'POST', 'Bearer fixture-token']));
+    assert.deepEqual(requests.map(({ path, method, token }) => [path, method, token]), Array(3).fill(['/events', 'POST', undefined]));
     assert.equal(requests[0].key, requests[2].key); // same idempotency key on the retry
     assert.equal(retried.slug, requests[0].payload.slug);
 
@@ -127,10 +126,10 @@ test('imported events are listed in the app automatically, and failures are retr
     await manager.idle();
     assert.equal(created.length, 3);
     const repeated = (await call('/api/state')).body.platforms.find((p) => p.url === listing).lastRun;
-    assert.equal(repeated.unchanged, 2);
-    assert.equal(repeated.review, 1); // the source date is still expired
-    assert.equal(repeated.detailPagesRead, 3);
-    assert.equal(repeated.detailsSaved, 3);
+    assert.equal(repeated.unchanged, 3);
+    assert.equal(repeated.previouslySaved, 3);
+    assert.equal(repeated.detailPagesRead, 0);
+    assert.equal(repeated.detailsSaved, 0);
 
     assert.equal((await fetch(`${base}/api/platform/run`, { method: 'POST', headers: { cookie }, body: 'x' })).status, 415);
   } finally {
@@ -139,7 +138,6 @@ test('imported events are listed in the app automatically, and failures are retr
     destination.closeAllConnections();
     destination.close();
     if (previousUrl === undefined) delete process.env.EVENT_API_URL; else process.env.EVENT_API_URL = previousUrl;
-    if (previousToken === undefined) delete process.env.EVENT_API_TOKEN; else process.env.EVENT_API_TOKEN = previousToken;
   }
 });
 

@@ -64,9 +64,13 @@ export default function Events({ state, act, sourceId, clearSource }) {
   const [city, setCity] = useState('');
   const [showEarlier, setShowEarlier] = useState(false);
   const source = state.platforms.find((platform) => platform.id === sourceId);
+  const [onlyNew, setOnlyNew] = useState(() => Boolean(source?.lastRun?.previouslySaved));
+  const newIds = new Set(source?.lastRun?.outcomes?.filter(o => o.reused === false).map(o => o.recordId));
   const resultUrls = new Set(source?.lastRun?.outcomes?.filter(({ outcome }) => outcome !== 'failed' && outcome !== 'skipped').map(({ url }) => url));
   const earlier = source ? 0 : state.events.filter((e) => e.earlierImport).length;
-  const events = state.events.filter((e) => source ? resultUrls.has(e.url) : showEarlier || !e.earlierImport);
+  const events = state.events.filter((e) => source
+    ? (state.hasRunSnapshot || resultUrls.has(e.url)) && (!onlyNew || newIds.has(e.id))
+    : showEarlier || !e.earlierImport);
   const checksFor = (record) => record.sourceChecks ?? record.problems ?? [];
   const filterStatus = (record) => checksFor(record).length ? 'review' : record.status === 'sent' ? 'sent' : 'ready';
   const cities = [...new Set(events.map((e) => e.event.city).filter(Boolean))].sort();
@@ -106,6 +110,10 @@ export default function Events({ state, act, sourceId, clearSource }) {
       </header>
       {source && state.hasRunSnapshot === false && <p className="mute small">This older import shows the latest saved details. Import again to save a copy for this listing.</p>}
       <div className="toolbar">
+        {source?.lastRun?.previouslySaved > 0 && <label className="check inline">
+          <input type="checkbox" checked={onlyNew} onChange={e => { setOnlyNew(e.target.checked); setCity(''); }} />
+          Only new events ({newIds.size})
+        </label>}
         <div className="seg" role="group" aria-label="Filter by status">
           {[['all', 'All'], ['review', 'Needs checking'], ['ready', 'Extracted'], ['sent', 'Previously listed']].map(([id, label]) => (
             <button key={id} aria-pressed={filter === id} className={`segbtn ${id}`} onClick={() => setFilter(id)}>
@@ -128,7 +136,7 @@ export default function Events({ state, act, sourceId, clearSource }) {
         <button className="btn" disabled={!links.trim()}>Add</button>
       </form>
 
-      {!shown.length && <p className="empty">No events here yet. Import a listing page to fill this list.</p>}
+      {!shown.length && <p className="empty">{onlyNew && !newIds.size ? 'This run found no new events.' : 'No events match this view.'}</p>}
       <ul className="events">
         {shown.map((r) => {
           const status = filterStatus(r);

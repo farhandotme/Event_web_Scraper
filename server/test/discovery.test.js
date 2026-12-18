@@ -121,7 +121,7 @@ test('adding an existing URL by hand refreshes its saved event immediately', asy
   assert.equal(manager.state().events[0].event.start_date, '');
 });
 
-test('importing the same listing twice reads the changed detail page, even after an edit', async () => {
+test('listing checks reuse saved details and preserve manual edits', async () => {
   const base = 'https://example.test';
   let description = 'Originally announced';
   let reads = 0;
@@ -143,11 +143,10 @@ test('importing the same listing twice reads the changed detail page, even after
   await manager.runPlatform(manager.state().platforms[0].id);
   await manager.idle();
   const state = manager.state();
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   assert.equal(state.events[0].event.description, 'My edited description');
-  assert.equal(state.events[0].sourceEvent.description, description);
   const run = state.platforms[0].lastRun;
-  assert.deepEqual([run.detailPagesRead, run.detailsSaved, run.sent], [1, 1, 0]);
+  assert.deepEqual([run.detailPagesRead, run.detailsSaved, run.previouslySaved, run.sent], [0, 0, 1, 0]);
   assert.equal(run.outcomes[0].detailCheckedAt, state.events[0].checkedAt);
 });
 
@@ -156,6 +155,48 @@ test('a city prefix from a District listing never applies to a different site', 
   assert.equal(districtListingCity('https://district.in/events/things-to-do-in-new-delhi-book-tickets'), 'new delhi');
   assert.equal(districtListingCity('https://example.test/events/music-in-shillong-book-tickets'), '');
   assert.equal(districtListingCity('https://www.district.in/events/live-in-concert-buy-tickets'), '');
+});
+
+test('daily checks after restart read and deliver only newly discovered event identities', async () => {
+  const store = memoryStore();
+  const reads = [], deliveries = [];
+  let day = 1, listings = 0;
+  const deps = {
+    render: async (url, { listing }) => {
+      if (!listing) { reads.push(url); return { html: '<main>show</main>', finalUrl: url }; }
+      listings++;
+      const links = [`/book?id=A&utm_source=day${day}`, '/book?id=B', '/book?id=B#featured'];
+      if (day >= 2) links.push('/book?id=C');
+      return { html: links.map(link => `<a href="${link}">show</a>`).join(''), finalUrl: url };
+    },
+    extract: async (_, url) => ({ is_single_event: true, title: new URL(url).searchParams.get('id'),
+      category: 'Music', description: 'Concert', start_date: '2099-01-01', city: 'Shillong', ticket_tiers: [] }),
+    create: async e => { deliveries.push(e.title); return { id: e.title }; },
+  };
+  let manager = await createManager({ store, deps, delayMs: 0 });
+  await manager.importListings(['https://shows.test/list']);
+  await manager.idle();
+  assert.deepEqual(deliveries, ['A','B']);
+  for (day = 2; day <= 3; day++) {
+    const persisted = await store.load();
+    assert.equal(persisted.platforms[0].autoRun, 24);
+    persisted.platforms[0].lastRun.startedAt = new Date(Date.now() - 25 * 3600_000).toISOString();
+    await store.save(persisted);
+    manager = await createManager({ store, deps, delayMs: 0 });
+    const before = reads.length;
+    await manager.tick(); await manager.idle();
+    const { id, lastRun } = manager.state().platforms[0];
+    const expectedNew = day === 2 ? 1 : 0;
+    assert.deepEqual([reads.length - before, lastRun.detailsSaved, lastRun.sent], Array(3).fill(expectedNew));
+    assert.equal(lastRun.previouslySaved, 3 - expectedNew);
+    const records = manager.state(id).events;
+    assert.equal(records.length, 3);
+    assert.equal(manager.exportEvents(records.map(e => e.id), id).length, 3);
+    await manager.tick(); await manager.idle();
+    assert.equal(listings, day);
+  }
+  assert.deepEqual(deliveries, ['A','B','C']);
+  assert.equal(manager.state().events.length, 3);
 });
 
 test('exporting one listing preserves the source details and affiliate link after another import', async () => {
@@ -179,7 +220,7 @@ test('exporting one listing preserves the source details and affiliate link afte
   const [b] = reopened.exportEvents(ids, second.id);
   assert.equal(a.description, 'First source check');
   assert.equal(a.affiliateUrl, base + '/shared?ref=first');
-  assert.equal(b.description, description);
+  assert.equal(b.description, 'First source check');
   assert.equal(b.affiliateUrl, base + '/shared?ref=second');
 });
 
